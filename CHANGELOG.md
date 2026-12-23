@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/mmars-bit/image-resizer/compare/v0.6.0...v0.7.0) (2026-12-23)
+
+
+### Features
+
+* add format conversion without resizing ([fbf9641](https://github.com/mmars-bit/image-resizer/commit/fbf9641fbbf7a28492a9b4c13b914425d6a385a8))
+* add format conversion without resizing ([#2](https://github.com/mmars-bit/image-resizer/issues/2)) ([c731c55](https://github.com/mmars-bit/image-resizer/commit/c731c5592cdf4b521fa231132bfa81f06cea1e5a))
+
 ## [0.6.0](https://github.com/mmars-bit/image-resizer/compare/v0.5.0...v0.6.0) (2026-09-15)
 
 
