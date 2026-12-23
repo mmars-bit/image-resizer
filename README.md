@@ -10,12 +10,13 @@ Kleines, eigenständiges Web-Tool zum Hochladen, Skalieren, Zuschneiden und Konv
 - Seitenverhältnisgebundene Crop-Auswahl für Crop / Cover sowie freie Ausschnittauswahl für Stretch
 - Crop skaliert den ausgewählten Ausschnitt ohne Verzerrung auf die Zielgröße
 - Resize-Modi: exaktes Strecken sowie proportionales Füllen und Zuschneiden
-- Ausgabe als JPEG, PNG, WebP und AVIF (wenn der Container-Codec AVIF unterstützt)
-- Lokale Originalvorschau sowie serverseitige Ergebnisvorschau und Download
+- Nur umwandeln: Dateiformat ändern und Originalgröße behalten, zum Beispiel HEIC in PNG
+- Ausgabe als JPEG, PNG, WebP, GIF (Standbild) und AVIF (wenn der Container-Codec AVIF unterstützt)
+- Lokale Originalvorschau (bei Formaten wie HEIC, die der Browser nicht anzeigen kann, vom Server erzeugt) sowie serverseitige Ergebnisvorschau und Download
 - Zoom bis 800 % in beiden Vorschauen: Strg + Mausrad oder die Schaltflächen unter der Vorschau, Verschieben mit Alt + Ziehen oder der mittleren Maustaste. Der Crop-Rahmen folgt dem Zoom, das Ergebnis bleibt davon unberührt
 - Live-Vorschau: das Ergebnis wird nach einer kurzen Pause automatisch neu erzeugt, sobald Crop oder Einstellungen fertig geändert sind (abschaltbar)
 - Einstellbare Qualität für JPEG, WebP und AVIF
-- Metadatenentfernung inklusive EXIF/GPS ist standardmäßig aktiv
+- Metadatenentfernung inklusive EXIF/GPS ist standardmäßig aktiv; eingebettete Farbprofile werden dabei nach sRGB umgerechnet
 - Validierung, Upload- und Pixelgrenzen sowie saubere Fehlermeldungen
 
 Die Weboberfläche startet mit Stretch und JPEG als Ausgabeformat. Bei einem gewählten Zielseitenverhältnis wird die Höhe aus der Breite berechnet.
@@ -76,11 +77,11 @@ Ungültige oder nicht-positive Limitwerte verhindern den Serverstart. Nicht nume
 
 Der Container installiert `libvips` und HEIF-Codec-Plugins. Damit stehen in der Standardkonfiguration JPEG, PNG, WebP, TIFF, GIF, HEIC/HEIF und AVIF zur Verfügung, soweit der jeweilige `libvips`-Decoder das konkrete Bild unterstützt. Nicht unterstützte oder beschädigte Dateien liefern eine kontrollierte Fehlermeldung.
 
-Als Ausgabe werden JPEG, PNG, WebP und AVIF angeboten. Die AVIF-Verfügbarkeit setzt voraus, dass der verwendete `libvips`-/HEIF-Build einen AV1-Encoder bereitstellt; das Docker-Image installiert die Debian-HEIF-Plugins dafür.
+Als Ausgabe werden JPEG, PNG, WebP, AVIF und GIF angeboten. GIF ist auf 256 Farben begrenzt und wird immer als Standbild geschrieben. Die AVIF-Verfügbarkeit setzt voraus, dass der verwendete `libvips`-/HEIF-Build einen AV1-Encoder bereitstellt; das Docker-Image installiert die Debian-HEIF-Plugins dafür.
 
 ## API
 
-`POST /api/resize` akzeptiert `multipart/form-data` mit den Feldern `file`, `width`, `height`, `mode`, `format`, `quality`, `cropX`, `cropY` und `stripMetadata`. Die Weboberfläche sendet bei Crop zusätzlich `cropLeft`, `cropTop`, `cropWidth` und `cropHeight` als normalisierte Werte zwischen `0` und `1`. Mit `mode=crop` wird der Ausschnitt ohne Verzerrung auf `width` x `height` skaliert; mit `mode=stretch` wird das Bild, oder ein optionaler manueller Ausschnitt, auf diese Größe gedehnt.
+`POST /api/resize` akzeptiert `multipart/form-data` mit den Feldern `file`, `width`, `height`, `mode`, `format`, `quality`, `cropX`, `cropY` und `stripMetadata`. Die Weboberfläche sendet bei Crop zusätzlich `cropLeft`, `cropTop`, `cropWidth` und `cropHeight` als normalisierte Werte zwischen `0` und `1`. Mit `mode=crop` wird der Ausschnitt ohne Verzerrung auf `width` x `height` skaliert; mit `mode=stretch` wird das Bild, oder ein optionaler manueller Ausschnitt, auf diese Größe gedehnt. Mit `mode=convert` bleibt die Originalgröße erhalten; `width` und `height` entfallen. Für `format` sind `jpeg`, `png`, `webp`, `avif` und `gif` möglich.
 
 ```bash
 curl \
@@ -97,7 +98,21 @@ curl \
   --output result.webp
 ```
 
+HEIC in PNG umwandeln:
+
+```bash
+curl \
+  -F "file=@IMG_1234.heic" \
+  -F "mode=convert" \
+  -F "format=png" \
+  -F "quality=85" \
+  http://localhost:8082/api/resize \
+  --output IMG_1234.png
+```
+
 Bei Erfolg liefert der Endpoint die Bilddaten mit passendem `Content-Type` und einem Download-Dateinamen. `GET /health` antwortet mit `{"status":"ok"}`.
+
+`POST /api/preview` erwartet nur das Feld `file` und liefert eine WebP-Vorschau mit höchstens 2048 Pixeln Kantenlänge. Die Header `X-Image-Width` und `X-Image-Height` enthalten die Maße des Originals.
 
 ## Limits und Sicherheit
 
@@ -115,7 +130,7 @@ Die Bildtests laufen im Build-Container oder auf einem System mit `libvips-dev`:
 go test ./...
 ```
 
-Sie prüfen die exakten Ergebnisdimensionen aller drei Resize-Modi und ungültige Dimensionen, Modi und Qualitätswerte.
+Sie prüfen die exakten Ergebnisdimensionen aller Modi, die Umwandlung von HEIC sowie ungültige Dimensionen, Modi und Qualitätswerte.
 
 ## Releases
 

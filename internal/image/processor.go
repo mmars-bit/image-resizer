@@ -7,6 +7,8 @@ import (
 	"github.com/davidbyttow/govips/v2/vips"
 )
 
+const previewMaxEdge = 2048
+
 type Processor struct {
 	limits Limits
 }
@@ -20,24 +22,19 @@ func (p *Processor) Process(input []byte, req Request) (Result, error) {
 		return Result{}, err
 	}
 
-	img, err := vips.NewImageFromBuffer(input)
+	img, err := p.load(input)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: %v", ErrUnsupportedImage, err)
+		return Result{}, err
 	}
 	defer img.Close()
-
-	if err := img.AutoRotate(); err != nil {
-		return Result{}, fmt.Errorf("autorotate image: %w", err)
-	}
 	inputWidth, inputHeight := img.Width(), img.Height()
-	if inputWidth <= 0 || inputHeight <= 0 {
-		return Result{}, ErrUnsupportedImage
-	}
-	if int64(inputWidth)*int64(inputHeight) > int64(p.limits.MaxMegapixels)*1_000_000 {
-		return Result{}, ErrTooManyPixels
-	}
 
 	switch req.Mode {
+	case ModeConvert:
+		req.Width, req.Height = inputWidth, inputHeight
+		if !p.validDimensions(req.Width, req.Height) {
+			return Result{}, ErrInvalidDimensions
+		}
 	case ModeStretch:
 		if req.ManualCrop {
 			err = manualCropAndResize(img, req)
@@ -54,6 +51,10 @@ func (p *Processor) Process(input []byte, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("transform image: unexpected output size %dx%d", img.Width(), img.Height())
 	}
 
+	// Stripping drops the ICC profile and GIF cannot store one, so bake it into sRGB.
+	if req.StripMetadata || req.Format == FormatGIF {
+		_ = img.OptimizeICCProfile()
+	}
 	if req.StripMetadata {
 		if err := img.RemoveMetadata(); err != nil {
 			return Result{}, fmt.Errorf("remove metadata: %w", err)
@@ -69,14 +70,66 @@ func (p *Processor) Process(input []byte, req Request) (Result, error) {
 	}, nil
 }
 
-func (p *Processor) validate(req Request) error {
-	if req.Width <= 0 || req.Height <= 0 || req.Width > p.limits.MaxWidth || req.Height > p.limits.MaxHeight {
-		return ErrInvalidDimensions
+// Preview renders a browser-friendly version of images the browser cannot decode itself.
+func (p *Processor) Preview(input []byte) (Result, error) {
+	img, err := p.load(input)
+	if err != nil {
+		return Result{}, err
 	}
-	if req.Mode != ModeStretch && req.Mode != ModeCrop {
+	defer img.Close()
+	inputWidth, inputHeight := img.Width(), img.Height()
+
+	if err := img.ThumbnailWithSize(previewMaxEdge, previewMaxEdge, vips.InterestingNone, vips.SizeDown); err != nil {
+		return Result{}, fmt.Errorf("scale preview: %w", err)
+	}
+	_ = img.OptimizeICCProfile()
+	data, contentType, extension, err := export(img, Request{Format: FormatWebP, Quality: 80, StripMetadata: true})
+	if err != nil {
+		return Result{}, fmt.Errorf("export preview: %w", err)
+	}
+	return Result{
+		Data: data, ContentType: contentType, Extension: extension,
+		Width: img.Width(), Height: img.Height(), InputWidth: inputWidth, InputHeight: inputHeight,
+	}, nil
+}
+
+func (p *Processor) load(input []byte) (*vips.ImageRef, error) {
+	img, err := vips.NewImageFromBuffer(input)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnsupportedImage, err)
+	}
+	if err := p.prepare(img); err != nil {
+		img.Close()
+		return nil, err
+	}
+	return img, nil
+}
+
+func (p *Processor) prepare(img *vips.ImageRef) error {
+	if err := img.AutoRotate(); err != nil {
+		return fmt.Errorf("autorotate image: %w", err)
+	}
+	if img.Width() <= 0 || img.Height() <= 0 {
+		return ErrUnsupportedImage
+	}
+	if int64(img.Width())*int64(img.Height()) > int64(p.limits.MaxMegapixels)*1_000_000 {
+		return ErrTooManyPixels
+	}
+	return nil
+}
+
+func (p *Processor) validDimensions(width, height int) bool {
+	return width > 0 && height > 0 && width <= p.limits.MaxWidth && height <= p.limits.MaxHeight
+}
+
+func (p *Processor) validate(req Request) error {
+	if req.Mode != ModeStretch && req.Mode != ModeCrop && req.Mode != ModeConvert {
 		return ErrInvalidMode
 	}
-	if req.Format != FormatJPEG && req.Format != FormatPNG && req.Format != FormatWebP && req.Format != FormatAVIF {
+	if req.Mode != ModeConvert && !p.validDimensions(req.Width, req.Height) {
+		return ErrInvalidDimensions
+	}
+	if req.Format != FormatJPEG && req.Format != FormatPNG && req.Format != FormatWebP && req.Format != FormatAVIF && req.Format != FormatGIF {
 		return ErrInvalidFormat
 	}
 	if req.Quality < 1 || req.Quality > 100 {
@@ -180,6 +233,9 @@ func export(img *vips.ImageRef, req Request) ([]byte, string, string, error) {
 	case FormatAVIF:
 		data, _, err := img.ExportAvif(&vips.AvifExportParams{Quality: req.Quality, StripMetadata: req.StripMetadata, Effort: 4})
 		return data, "image/avif", "avif", err
+	case FormatGIF:
+		data, _, err := img.ExportGIF(vips.NewGifExportParams())
+		return data, "image/gif", "gif", err
 	default:
 		return nil, "", "", ErrInvalidFormat
 	}

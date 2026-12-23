@@ -18,35 +18,8 @@ import (
 
 func (s *Server) resize(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	// The extra space admits multipart boundaries and the small form fields.
-	r.Body = http.MaxBytesReader(w, r.Body, s.config.MaxUploadBytes+(1<<20))
-	if err := r.ParseMultipartForm(s.config.MaxUploadBytes + (1 << 20)); err != nil {
-		s.handleMultipartError(w, err)
-		return
-	}
-	defer r.MultipartForm.RemoveAll()
-
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "Bitte wählen Sie eine Bilddatei aus.")
-		return
-	}
-	defer file.Close()
-	if header.Size <= 0 {
-		writeError(w, http.StatusBadRequest, "Die hochgeladene Datei ist leer.")
-		return
-	}
-	if header.Size > s.config.MaxUploadBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "Die Datei ist zu groß.")
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(file, s.config.MaxUploadBytes+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "Die Datei konnte nicht gelesen werden.")
-		return
-	}
-	if int64(len(data)) > s.config.MaxUploadBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "Die Datei ist zu groß.")
+	data, uploadName, ok := s.readUpload(w, r)
+	if !ok {
 		return
 	}
 	req, err := parseRequest(r)
@@ -56,29 +29,101 @@ func (s *Server) resize(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logger.Info("resize request", "bytes", len(data), "width", req.Width, "height", req.Height, "mode", req.Mode, "format", req.Format)
 
-	select {
-	case s.processing <- struct{}{}:
-		defer func() { <-s.processing }()
-	case <-r.Context().Done():
+	if !s.acquire(r) {
 		return
 	}
+	defer s.release()
 	result, err := s.processor.Process(data, req)
 	if err != nil {
-		status, message := processError(err)
-		s.logger.Error("image processing failed", "error", err, "duration", time.Since(started))
-		writeError(w, status, message)
+		s.writeProcessError(w, err, started)
 		return
 	}
 
-	filename := outputFilename(header.Filename, result.Width, result.Height, result.Extension)
-	w.Header().Set("Content-Type", result.ContentType)
+	filename := outputFilename(uploadName, req.Mode, result)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	writeImage(w, result, result.Width, result.Height)
+	s.logger.Info("image resized", "duration", time.Since(started), "input_width", result.InputWidth, "input_height", result.InputHeight, "output_width", result.Width, "output_height", result.Height, "format", req.Format)
+}
+
+// preview reports the original dimensions because the rendered image may be scaled down.
+func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	data, _, ok := s.readUpload(w, r)
+	if !ok {
+		return
+	}
+	if !s.acquire(r) {
+		return
+	}
+	defer s.release()
+	result, err := s.processor.Preview(data)
+	if err != nil {
+		s.writeProcessError(w, err, started)
+		return
+	}
+	writeImage(w, result, result.InputWidth, result.InputHeight)
+	s.logger.Info("preview created", "duration", time.Since(started), "input_width", result.InputWidth, "input_height", result.InputHeight)
+}
+
+func (s *Server) readUpload(w http.ResponseWriter, r *http.Request) ([]byte, string, bool) {
+	// The extra space admits multipart boundaries and the small form fields.
+	r.Body = http.MaxBytesReader(w, r.Body, s.config.MaxUploadBytes+(1<<20))
+	if err := r.ParseMultipartForm(s.config.MaxUploadBytes + (1 << 20)); err != nil {
+		s.handleMultipartError(w, err)
+		return nil, "", false
+	}
+	defer r.MultipartForm.RemoveAll()
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Bitte wählen Sie eine Bilddatei aus.")
+		return nil, "", false
+	}
+	defer file.Close()
+	if header.Size <= 0 {
+		writeError(w, http.StatusBadRequest, "Die hochgeladene Datei ist leer.")
+		return nil, "", false
+	}
+	if header.Size > s.config.MaxUploadBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "Die Datei ist zu groß.")
+		return nil, "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(file, s.config.MaxUploadBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Die Datei konnte nicht gelesen werden.")
+		return nil, "", false
+	}
+	if int64(len(data)) > s.config.MaxUploadBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "Die Datei ist zu groß.")
+		return nil, "", false
+	}
+	return data, header.Filename, true
+}
+
+func (s *Server) acquire(r *http.Request) bool {
+	select {
+	case s.processing <- struct{}{}:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
+func (s *Server) release() { <-s.processing }
+
+func (s *Server) writeProcessError(w http.ResponseWriter, err error, started time.Time) {
+	status, message := processError(err)
+	s.logger.Error("image processing failed", "error", err, "duration", time.Since(started))
+	writeError(w, status, message)
+}
+
+func writeImage(w http.ResponseWriter, result image.Result, width, height int) {
+	w.Header().Set("Content-Type", result.ContentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(result.Data)))
-	w.Header().Set("X-Image-Width", strconv.Itoa(result.Width))
-	w.Header().Set("X-Image-Height", strconv.Itoa(result.Height))
+	w.Header().Set("X-Image-Width", strconv.Itoa(width))
+	w.Header().Set("X-Image-Height", strconv.Itoa(height))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(result.Data)
-	s.logger.Info("image resized", "duration", time.Since(started), "input_width", result.InputWidth, "input_height", result.InputHeight, "output_width", result.Width, "output_height", result.Height, "format", req.Format)
 }
 
 func (s *Server) handleMultipartError(w http.ResponseWriter, err error) {
@@ -91,13 +136,16 @@ func (s *Server) handleMultipartError(w http.ResponseWriter, err error) {
 }
 
 func parseRequest(r *http.Request) (image.Request, error) {
-	width, err := parseIntField(r, "width")
-	if err != nil {
-		return image.Request{}, err
-	}
-	height, err := parseIntField(r, "height")
-	if err != nil {
-		return image.Request{}, err
+	mode := r.FormValue("mode")
+	var width, height int
+	var err error
+	if mode != image.ModeConvert {
+		if width, err = parseIntField(r, "width"); err != nil {
+			return image.Request{}, err
+		}
+		if height, err = parseIntField(r, "height"); err != nil {
+			return image.Request{}, err
+		}
 	}
 	quality, err := parseIntField(r, "quality")
 	if err != nil {
@@ -115,7 +163,7 @@ func parseRequest(r *http.Request) (image.Request, error) {
 		return image.Request{}, err
 	}
 	return image.Request{
-		Width: width, Height: height, Mode: r.FormValue("mode"), Format: r.FormValue("format"), Quality: quality,
+		Width: width, Height: height, Mode: mode, Format: r.FormValue("format"), Quality: quality,
 		CropX:         defaultValue(r.FormValue("cropX"), "center"),
 		CropY:         defaultValue(r.FormValue("cropY"), "center"),
 		ManualCrop:    manualCrop.enabled,
@@ -201,13 +249,16 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
 
-func outputFilename(original string, width, height int, extension string) string {
+func outputFilename(original, mode string, result image.Result) string {
 	base := strings.TrimSuffix(filepath.Base(original), filepath.Ext(original))
 	base = safeLogName(base)
 	if base == "" {
 		base = "image"
 	}
-	return fmt.Sprintf("%s-%dx%d.%s", base, width, height, extension)
+	if mode == image.ModeConvert {
+		return fmt.Sprintf("%s.%s", base, result.Extension)
+	}
+	return fmt.Sprintf("%s-%dx%d.%s", base, result.Width, result.Height, result.Extension)
 }
 
 func safeLogName(value string) string {

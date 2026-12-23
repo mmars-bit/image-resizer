@@ -2,6 +2,7 @@ package image
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -77,6 +78,98 @@ func TestStretchCropsThenProducesTargetDimensions(t *testing.T) {
 	}
 }
 
+func TestConvertKeepsOriginalDimensions(t *testing.T) {
+	for format, want := range map[string]vips.ImageType{
+		FormatJPEG: vips.ImageTypeJPEG,
+		FormatPNG:  vips.ImageTypePNG,
+		FormatWebP: vips.ImageTypeWEBP,
+		FormatAVIF: vips.ImageTypeAVIF,
+		FormatGIF:  vips.ImageTypeGIF,
+	} {
+		t.Run(format, func(t *testing.T) {
+			result := processFixture(t, 400, 300, Request{Mode: ModeConvert, Format: format, Quality: 85, StripMetadata: true})
+			assertDimensions(t, result.Data, 400, 300)
+			if got := vips.DetermineImageType(result.Data); got != want {
+				t.Fatalf("image type = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestConvertHEICToPNG(t *testing.T) {
+	img := fixtureImage(t, 400, 300)
+	defer img.Close()
+	heic, _, err := img.ExportHeif(vips.NewHeifExportParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := vips.DetermineImageType(heic); got != vips.ImageTypeHEIF {
+		t.Fatalf("fixture type = %v, want HEIF", got)
+	}
+	result, err := testProcessor.Process(heic, Request{Mode: ModeConvert, Format: FormatPNG, Quality: 85, StripMetadata: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := decodePNG(t, result.Data).Bounds().Size(); size != image.Pt(400, 300) {
+		t.Fatalf("size = %v, want 400x300", size)
+	}
+}
+
+func TestStrippingWideGamutProfileKeepsColors(t *testing.T) {
+	img := fixtureImage(t, 200, 200)
+	defer img.Close()
+	if err := img.TransformICCProfile("p3"); err != nil {
+		t.Fatal(err)
+	}
+	data, _, err := img.ExportPng(vips.NewPngExportParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wideRed, _, _, _ := decodePNG(t, data).At(190, 20).RGBA()
+	if wideRed>>8 > 185 {
+		t.Fatalf("fixture was not converted to P3: red=%d", wideRed>>8)
+	}
+	result, err := testProcessor.Process(data, Request{Mode: ModeConvert, Format: FormatPNG, Quality: 85, StripMetadata: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	red, _, _, _ := decodePNG(t, result.Data).At(190, 20).RGBA()
+	if math.Abs(float64(red>>8)-190) > 4 {
+		t.Fatalf("red = %d, want about 190", red>>8)
+	}
+}
+
+func TestConvertRespectsDimensionLimits(t *testing.T) {
+	img := fixtureImage(t, 400, 300)
+	defer img.Close()
+	data, _, err := img.ExportPng(vips.NewPngExportParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	processor := NewProcessor(Limits{MaxWidth: 399, MaxHeight: 399, MaxMegapixels: 100})
+	_, err = processor.Process(data, Request{Mode: ModeConvert, Format: FormatPNG, Quality: 85})
+	if !errors.Is(err, ErrInvalidDimensions) {
+		t.Fatalf("error = %v, want %v", err, ErrInvalidDimensions)
+	}
+}
+
+func TestPreviewScalesDownAndReportsOriginalDimensions(t *testing.T) {
+	img := fixtureImage(t, 4096, 1024)
+	defer img.Close()
+	data, _, err := img.ExportPng(vips.NewPngExportParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := testProcessor.Preview(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDimensions(t, result.Data, 2048, 512)
+	if result.InputWidth != 4096 || result.InputHeight != 1024 {
+		t.Fatalf("input = %dx%d, want 4096x1024", result.InputWidth, result.InputHeight)
+	}
+}
+
 func TestInvalidRequestsAreRejected(t *testing.T) {
 	base := Request{Width: 100, Height: 100, Mode: ModeStretch, Format: FormatPNG, Quality: 85}
 	for name, mutate := range map[string]func(*Request){
@@ -104,7 +197,7 @@ func TestInvalidRequestsAreRejected(t *testing.T) {
 	}
 }
 
-func processFixture(t *testing.T, width, height int, req Request) Result {
+func fixtureImage(t *testing.T, width, height int) *vips.ImageRef {
 	t.Helper()
 	fixture := image.NewNRGBA(image.Rect(0, 0, width, height))
 	for y := 0; y < height; y++ {
@@ -116,6 +209,12 @@ func processFixture(t *testing.T, width, height int, req Request) Result {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return img
+}
+
+func processFixture(t *testing.T, width, height int, req Request) Result {
+	t.Helper()
+	img := fixtureImage(t, width, height)
 	data, _, err := img.ExportPng(vips.NewPngExportParams())
 	img.Close()
 	if err != nil {

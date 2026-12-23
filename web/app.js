@@ -35,6 +35,7 @@ let busy = false;
 let previewTimer;
 let previewPending = false;
 let previewController;
+let sourceController;
 let renderedKey;
 const settingsStorageKey = 'image-resizer.settings.v2';
 // The pause that marks an edit as finished, so dragging never triggers a render.
@@ -256,7 +257,7 @@ function restoreSettings() {
     if (validDimension(settings.height, heightInput)) heightInput.value = settings.height;
     if (typeof settings.aspectRatioLocked === 'boolean') setAspectRatioLock(settings.aspectRatioLocked);
     if (validOption('#preset', settings.preset)) document.querySelector('#preset').value = settings.preset;
-    if (['crop', 'stretch'].includes(settings.mode)) form.elements.mode.value = settings.mode;
+    if (['crop', 'stretch', 'convert'].includes(settings.mode)) form.elements.mode.value = settings.mode;
     if (validOption('#format', settings.format)) document.querySelector('#format').value = settings.format;
     if (Number.isInteger(Number(settings.quality)) && Number(settings.quality) >= Number(quality.min) && Number(settings.quality) <= Number(quality.max)) {
       quality.value = settings.quality;
@@ -338,7 +339,7 @@ document.addEventListener('paste', (event) => {
 function selectFile(file) {
   clearMessage(uploadError);
   if (!file) return;
-  if (!file.type.startsWith('image/') && !/\.(heic|heif)$/i.test(file.name)) {
+  if (!file.type.startsWith('image/') && !/\.(heic|heif|avif)$/i.test(file.name)) {
     showMessage(uploadError, 'Bitte wählen Sie eine Bilddatei.');
     return;
   }
@@ -347,6 +348,7 @@ function selectFile(file) {
     return;
   }
   cancelPreview();
+  cancelSourcePreview();
   renderedKey = undefined;
   resultPanel.hidden = true;
   if (resultURL) URL.revokeObjectURL(resultURL);
@@ -370,8 +372,10 @@ function selectFile(file) {
   sourceURL = URL.createObjectURL(file);
   sourceZoom.reset();
   resultZoom.reset();
+  let originalSize;
   sourcePreview.onload = () => {
-    document.querySelector('#source-resolution').textContent = `${sourcePreview.naturalWidth} x ${sourcePreview.naturalHeight} px`;
+    const { width, height } = originalSize || { width: sourcePreview.naturalWidth, height: sourcePreview.naturalHeight };
+    document.querySelector('#source-resolution').textContent = `${width} x ${height} px`;
     sourcePreview.hidden = false;
     sourcePlaceholder.hidden = true;
     sourceWrap.classList.remove('empty');
@@ -381,7 +385,7 @@ function selectFile(file) {
     syncCropEditor();
     schedulePreview();
   };
-  sourcePreview.onerror = () => {
+  const showUnavailable = () => {
     document.querySelector('#source-resolution').textContent = 'Browser-Vorschau nicht verfügbar';
     sourcePreview.hidden = true;
     sourcePlaceholder.textContent = 'Vorschau für dieses Format nicht verfügbar';
@@ -392,11 +396,53 @@ function selectFile(file) {
     cropState = undefined;
     schedulePreview();
   };
+  sourcePreview.onerror = async () => {
+    sourcePreview.onerror = showUnavailable;
+    sourcePreview.hidden = true;
+    cropEditor.hidden = true;
+    cropState = undefined;
+    sourcePlaceholder.textContent = 'Vorschau wird erstellt';
+    sourcePlaceholder.hidden = false;
+    const controller = new AbortController();
+    sourceController = controller;
+    try {
+      const preview = await fetchSourcePreview(file, controller.signal);
+      if (sourceController !== controller) return;
+      originalSize = preview;
+      URL.revokeObjectURL(sourceURL);
+      sourceURL = URL.createObjectURL(preview.blob);
+      sourcePreview.src = sourceURL;
+    } catch (_) {
+      if (sourceController === controller) showUnavailable();
+    } finally {
+      if (sourceController === controller) sourceController = undefined;
+    }
+  };
   sourcePreview.src = sourceURL;
+}
+
+async function fetchSourcePreview(file, signal) {
+  const data = new FormData();
+  data.set('file', file, file.name);
+  const response = await fetch('/api/preview', { method: 'POST', body: data, signal });
+  if (!response.ok) throw new Error('preview unavailable');
+  return {
+    blob: await response.blob(),
+    width: Number(response.headers.get('x-image-width')),
+    height: Number(response.headers.get('x-image-height')),
+  };
+}
+
+function cancelSourcePreview() {
+  if (!sourceController) return;
+  const controller = sourceController;
+  sourceController = undefined;
+  controller.abort();
 }
 
 function resetImage() {
   cancelPreview();
+  cancelSourcePreview();
   renderedKey = undefined;
   if (sourceURL) URL.revokeObjectURL(sourceURL);
   if (resultURL) URL.revokeObjectURL(resultURL);
@@ -490,6 +536,7 @@ form.elements.stripMetadata.addEventListener('change', settingsChanged);
 function syncConditionalOptions() {
   const mode = form.elements.mode.value;
   const cropEnabled = mode === 'crop' || mode === 'stretch';
+  document.querySelector('#size-options').hidden = mode === 'convert';
   document.querySelector('#crop-options').hidden = !cropEnabled;
   document.querySelector('#crop-help').textContent = mode === 'crop'
     ? 'Ziehen Sie außerhalb des Rahmens eine neue Auswahl auf. Im Rahmen verschieben Sie die Auswahl; Ecken und Kanten ändern ihre Größe.'
@@ -863,7 +910,7 @@ async function generate(preview) {
   }
   const width = Number(widthInput.value);
   const height = Number(heightInput.value);
-  if (!validDimension(width, widthInput) || !validDimension(height, heightInput)) {
+  if (!convertOnly() && (!validDimension(width, widthInput) || !validDimension(height, heightInput))) {
     if (!preview) showMessage(formError, `Breite und Höhe müssen ganze Zahlen zwischen ${widthInput.min} und ${widthInput.max} sein.`);
     return;
   }
@@ -914,8 +961,10 @@ async function generate(preview) {
 function buildRequest() {
   const data = new FormData(form);
   data.set('file', selectedFile, selectedFile.name);
-  data.set('width', widthInput.value);
-  data.set('height', heightInput.value);
+  if (convertOnly()) {
+    data.delete('width');
+    data.delete('height');
+  }
   if (manualCropActive()) {
     data.set('cropLeft', cropState.x.toFixed(6));
     data.set('cropTop', cropState.y.toFixed(6));
@@ -944,6 +993,10 @@ function revealResult() {
   resultPanel.hidden = false;
   resultPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   document.querySelector('#result-heading').focus({ preventScroll: true });
+}
+
+function convertOnly() {
+  return form.elements.mode.value === 'convert';
 }
 
 function manualCropActive() {
@@ -1005,5 +1058,6 @@ function filenameFromResponse(disposition) {
 }
 function outputName(name, width, height, format) {
   const base = name.replace(/\.[^.]+$/, '') || 'image';
-  return `${base}-${width}x${height}.${format === 'jpeg' ? 'jpg' : format}`;
+  const extension = format === 'jpeg' ? 'jpg' : format;
+  return convertOnly() ? `${base}.${extension}` : `${base}-${width}x${height}.${extension}`;
 }

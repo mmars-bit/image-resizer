@@ -5,6 +5,7 @@ import "errors"
 const (
 	ModeStretch = "stretch"
 	ModeCrop    = "crop"
+	ModeConvert = "convert"
 )
 
 const (
@@ -12,6 +13,7 @@ const (
 	FormatPNG  = "png"
 	FormatWebP = "webp"
 	FormatAVIF = "avif"
+	FormatGIF  = "gif"
 )
 
 var (

@@ -43,6 +43,7 @@ func New(processor *image.Processor, config Config, logger *slog.Logger) (*Serve
 	mux.HandleFunc("GET /health", server.health)
 	mux.HandleFunc("GET /api/version", server.version)
 	mux.HandleFunc("POST /api/resize", server.resize)
+	mux.HandleFunc("POST /api/preview", server.preview)
 	mux.Handle("GET /", http.FileServer(http.FS(assets)))
 	serverHandler := securityHeaders(mux)
 	server.handler = serverHandler

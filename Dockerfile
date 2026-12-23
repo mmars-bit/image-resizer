@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
     libvips-dev \
+    libheif-plugins-all \
     && rm -rf /var/lib/apt/lists/*
 
 COPY go.mod go.sum ./
